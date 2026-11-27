@@ -21,7 +21,7 @@
     "url": "https://github.com/HsomeYang/encoding-switcher.git"
   },
   "bugs": {
-    "email": "2633352305@qq.com"
+    "url": "https://github.com/HsomeYang/encoding-switcher/issues"
   },
   "engines": {
     "vscode": "^1.75.0"
