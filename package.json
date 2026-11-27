@@ -1,8 +1,8 @@
 {
   "name": "encoding-switcher",
   "displayName": "编码自动切换器 (GB2312/UTF-8)",
-  "description": "自动检测文件编码并以正确编码打开，防止中文乱码；支持 UTF-8 与 GB2312 一键互相切换",
-  "version": "1.0.0",
+  "description": "打开 .c/.h 文件时自动检测编码并以正确编码打开，防止中文乱码；支持 UTF-8 与 GB2312 一键互相切换",
+  "version": "1.0.1",
   "icon": "resources/icon.png",
   "license": "MIT",
   "keywords": [
@@ -14,7 +14,7 @@
     "编码",
     "encoding converter"
   ],
-  "publisher": "leoy",
+  "publisher": "HsomeYang",
   "author": "上了个大笔当",
   "repository": {
     "type": "git",
@@ -39,21 +39,16 @@
       "properties": {
         "encoding-switcher.autoWorkspaceEncoding": {
           "type": "boolean",
-          "default": true,
-          "description": "激活时自动设置工作区回退编码 files.encoding=gb2312（短中文 GB 文件防乱码根治；工作区已显式设置时不覆盖）"
+          "default": false,
+          "description": "启用时在当前工作区写入 files.encoding=gb2312（会修改 .vscode/settings.json；默认关闭，工作区已显式设置时不覆盖）"
         },
         "encoding-switcher.batch.exclude": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "default": [
-            "output",
-            "node_modules",
-            ".git",
-            ".vscode"
-          ],
-          "description": "批量转换时跳过的目录名（不含路径，仅匹配目录名）"
+          "default": [],
+          "description": "批量转换时跳过的顶层文件名（仅匹配文件名，不含路径；子目录不会被扫描）"
         }
       }
     },
@@ -62,13 +57,19 @@
         "command": "encoding-switcher.scopeFile",
         "title": "转换范围：此文件（点击切换为整个文件夹全部）",
         "category": "编码切换",
-        "icon": "resources/scope-file.svg"
+        "icon": {
+          "light": "resources/scope-file-light.svg",
+          "dark": "resources/scope-file.svg"
+        }
       },
       {
         "command": "encoding-switcher.scopeFolder",
         "title": "转换范围：整个文件夹全部（点击切换回此文件）",
         "category": "编码切换",
-        "icon": "resources/scope-folder.svg"
+        "icon": {
+          "light": "resources/scope-folder-light.svg",
+          "dark": "resources/scope-folder.svg"
+        }
       },
       {
         "command": "encoding-switcher.toggleToUtf8",
@@ -79,6 +80,11 @@
         "command": "encoding-switcher.toggleToGb2312",
         "title": "以GB2312编码保存",
         "category": "编码切换"
+      },
+      {
+        "command": "encoding-switcher.clearLog",
+        "title": "清理诊断日志",
+        "category": "编码切换"
       }
     ],
     "menus": {
@@ -86,12 +92,20 @@
         {
           "command": "encoding-switcher.scopeFile",
           "group": "navigation@1",
-          "when": "!encoding-switcher:scopeBatch && encoding-switcher:isSource"
+          "when": "!encoding-switcher:scopeBatch && encoding-switcher:isSource",
+          "icon": {
+            "light": "resources/scope-file-light.svg",
+            "dark": "resources/scope-file.svg"
+          }
         },
         {
           "command": "encoding-switcher.scopeFolder",
           "group": "navigation@1",
-          "when": "encoding-switcher:scopeBatch && encoding-switcher:isSource"
+          "when": "encoding-switcher:scopeBatch && encoding-switcher:isSource",
+          "icon": {
+            "light": "resources/scope-folder-light.svg",
+            "dark": "resources/scope-folder.svg"
+          }
         },
         {
           "command": "encoding-switcher.toggleToUtf8",
@@ -110,6 +124,7 @@
     "vscode:prepublish": "npm run build",
     "build": "node esbuild.js",
     "watch": "node esbuild.js --watch",
+    "typecheck": "tsc --noEmit",
     "package": "vsce package"
   },
   "devDependencies": {

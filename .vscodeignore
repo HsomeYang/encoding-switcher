@@ -6,6 +6,9 @@ deploy.ps1
 **/*.map
 Sync_Master_Rece.c
 Sync_Master_Send.c
+user/**
+**/*.bak
+*.log
 .vscode/**
 **/.DS_Store
 .gitignore

@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import * as iconv from "iconv-lite";
-import { detectEncoding } from "./encoding";
+import { detectEncoding, DetectedEncoding } from "./encoding";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -11,6 +11,67 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 // Trae 偶发输出面板不落盘（整会话所有通道 0 字节），镜像一份到临时文件兜底
 let log: vscode.OutputChannel;
 let logFile = "";
+// 诊断镜像只保留最近内容：超过 256KB 截到 64KB；超过 24 小时或扩展停用时删除
+const LOG_MAX_BYTES = 256 * 1024;
+const LOG_KEEP_BYTES = 64 * 1024;
+const LOG_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+let logAppends = 0;
+
+function trimLogFile(): void {
+  if (!logFile) {
+    return;
+  }
+  try {
+    const st = fs.statSync(logFile);
+    if (st.size <= LOG_MAX_BYTES) {
+      return;
+    }
+    const keep = Math.min(st.size, LOG_KEEP_BYTES);
+    const fd = fs.openSync(logFile, "r");
+    const buf = Buffer.alloc(keep);
+    fs.readSync(fd, buf, 0, keep, st.size - keep);
+    fs.closeSync(fd);
+    let text = buf.toString("utf8");
+    // 去掉被截断的首行，避免留下半条日志
+    const nl = text.indexOf("\n");
+    if (nl >= 0) {
+      text = text.slice(nl + 1);
+    }
+    fs.writeFileSync(logFile, text);
+  } catch {
+    // 忽略
+  }
+}
+
+function initLogFile(): string {
+  const file = path.join(os.tmpdir(), "encoding-switcher-diag.log");
+  try {
+    const st = fs.statSync(file);
+    if (Date.now() - st.mtimeMs > LOG_MAX_AGE_MS || st.size > LOG_MAX_BYTES) {
+      fs.rmSync(file, { force: true });
+    }
+  } catch {
+    // 文件不存在或不可读，忽略
+  }
+  return file;
+}
+
+function clearLog(): void {
+  try {
+    log?.clear();
+  } catch {
+    // 忽略
+  }
+  if (!logFile) {
+    return;
+  }
+  try {
+    fs.rmSync(logFile, { force: true });
+  } catch {
+    // 忽略
+  }
+}
+
 function L(msg: string): void {
   const line = `[${new Date().toLocaleTimeString()}] ${msg}`;
   try {
@@ -21,6 +82,9 @@ function L(msg: string): void {
   if (logFile) {
     try {
       fs.appendFileSync(logFile, line + "\n");
+      if (++logAppends % 200 === 0) {
+        trimLogFile();
+      }
     } catch {
       // 忽略
     }
@@ -36,6 +100,12 @@ function findByUri(uri: vscode.Uri): vscode.TextDocument | undefined {
   return vscode.workspace.textDocuments.find(
     (d) => d.uri.toString() === uri.toString()
   );
+}
+
+// 本扩展的目标源文件（.c/.h）：自动检测/纠偏、标题按键、保存拦截统一使用
+function isSourceFile(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  return lower.endsWith(".c") || lower.endsWith(".h");
 }
 
 // 检测名 → iconv 解码名（utf8/utf-8/gb2312/gbk，unknown 由调用方先行拦截）
@@ -62,19 +132,43 @@ function showLogMsg(
   });
 }
 
-// 将字符串以指定编码写回文件（Node Buffer 不支持 gbk/gb2312，统一用 iconv-lite）
-function writeFileWithEncoding(
-  filePath: string,
-  text: string,
-  encoding: string
-): boolean {
+// 编码并做有损校验：iconv 遇到目标编码无法表示的字符时不抛错，而是静默替换为 '?'。
+// 因此必须“编码后再解码”逐字比对，不一致即视为有损，返回 null 由调用方中止转换。
+function encodeExact(text: string, encoding: string): Buffer | null {
   try {
     const buf = iconv.encode(text, encoding);
-    fs.writeFileSync(filePath, buf);
+    return iconv.decode(buf, encoding) === text ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
+// 原子写：先写同目录临时文件，再改名覆盖目标文件。
+// 任一环节失败时原文件保持完整，避免写一半（磁盘满/被占用/进程退出）留下残缺文件。
+function writeFileAtomic(filePath: string, buf: Buffer): boolean {
+  const tmp = `${filePath}.es-tmp-${process.pid}`;
+  try {
+    fs.writeFileSync(tmp, buf);
+    fs.renameSync(tmp, filePath);
     return true;
   } catch {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // 忽略
+    }
     return false;
   }
+}
+
+// 写后校验：重新读盘并按目标编码解码，必须与转换前的源文本逐字符一致
+function verifyWritten(
+  filePath: string,
+  expectedText: string,
+  iconvName: string
+): boolean {
+  const text = decodeFileBytes(filePath, iconvName);
+  return text !== null && text === expectedText;
 }
 
 // 按源编码读取磁盘字节为字符串（保证中文不丢，不依赖当前可能乱码的视图）
@@ -91,60 +185,28 @@ function decodeFileBytes(filePath: string, encoding: string): string | null {
   }
 }
 
-// ===== 前提：启用内核自带的“自动猜测编码” =====
+// ===== 编码检测与重开策略 =====
 //
 // 本环境（Trae SOLO 内核）已移除 workbench.action.reopenWithEncoding 命令，
-// 内核读取文件的流程支持 files.autoGuessEncoding + files.candidateGuessEncodings，
-// 且 gb2312 是可猜测编码（guessableName: "GB2312"）。
-// 因此：打开文件时由内核自动识别编码，扩展只负责“关闭→重开”触发重新解码。
-const REQUIRED_CANDIDATES = ["utf8", "gb2312", "gb18030"];
+// 因此扩展自行读盘检测编码，再通过“关闭→重开”触发重新解码。
+// 扩展不修改用户的 files.autoGuessEncoding / files.candidateGuessEncodings；
+// 仅在重开期间临时锁定 files.encoding（见 withForcedEncoding），结束后恢复。
 
-async function ensureAutoGuessEncoding(): Promise<void> {
-  try {
-    const cfg = vscode.workspace.getConfiguration("files");
-    const autoInspect = cfg.inspect<boolean>("autoGuessEncoding");
-    const candInspect = cfg.inspect<string[]>("candidateGuessEncodings");
-    const alreadyAuto =
-      autoInspect?.globalValue === true || autoInspect?.workspaceValue === true;
-    const cur = candInspect?.globalValue ?? [];
-    const merged = [...cur];
-    for (const c of REQUIRED_CANDIDATES) {
-      if (!merged.includes(c)) {
-        merged.push(c);
-      }
-    }
-    if (!alreadyAuto) {
-      await cfg.update("autoGuessEncoding", true, vscode.ConfigurationTarget.Global);
-    }
-    if (merged.length !== cur.length) {
-      await cfg.update(
-        "candidateGuessEncodings",
-        merged,
-        vscode.ConfigurationTarget.Global
-      );
-    }
-    L(
-      `自动猜测编码设置已就绪：autoGuessEncoding=true, candidates=[${merged.join(", ")}]`
-    );
-  } catch (e) {
-    L(`写入自动猜测编码设置失败: ${String(e)}`);
-  }
-}
-
-// ===== 工作区回退编码：短中文 GB 文件防乱码的根治手段 =====
+// ===== 工作区回退编码：短中文 GB 文件防乱码的可选手段 =====
 //
 // 内核打开文件的流程：autoGuessEncoding 先猜；置信度不足时回退到 files.encoding
 // （未设置时默认 utf8——这正是 Eeprom.h 这类只有几个汉字的短中文 GB 文件被误按
-// utf8 打开的根因）。本项目规范为 GBK，把工作区回退编码设为 gb2312 后：
-//   - 短中文 GB 文件：猜测低置信 → 回退 gb2312 → 恒正确；
+// utf8 打开的根因）。启用本项后把工作区回退编码设为 gb2312：
+//   - 短中文 GB 文件：猜测低置信 → 回退 gb2312 → 直接正确；
 //   - UTF-8 文件：多字节强信号置信度高 → 仍走猜测，不受影响。
-// 用户已在工作区显式设置 files.encoding 时尊重不覆盖；可用配置关闭。
+// 默认关闭，避免静默修改用户工程；用户在工作区已有显式设置时不覆盖。
 async function ensureWorkspaceEncoding(): Promise<void> {
   try {
     const on = vscode.workspace
       .getConfiguration("encoding-switcher")
-      .get<boolean>("autoWorkspaceEncoding", true);
+      .get<boolean>("autoWorkspaceEncoding", false);
     if (!on) {
+      L("autoWorkspaceEncoding 未启用（默认关闭），不修改工作区 files.encoding");
       return;
     }
     const cfg = vscode.workspace.getConfiguration("files");
@@ -172,8 +234,7 @@ function registerSaveGuard(context: vscode.ExtensionContext): void {
       if (doc.uri.scheme !== "file") {
         return;
       }
-      const name = path.basename(doc.uri.fsPath).toLowerCase();
-      if (!name.endsWith(".c") && !name.endsWith(".h")) {
+      if (!isSourceFile(doc.uri.fsPath)) {
         return;
       }
       if (!doc.getText().includes("\uFFFD")) {
@@ -208,12 +269,17 @@ function registerSaveGuard(context: vscode.ExtensionContext): void {
 //   1) 内容比对：轮询读取 doc.getText() 与“按正确编码解码出的文本”比对；
 //   2) 内核检查：doc.encoding 报告的编码 id 应与目标编码一致（expectedEncIds）。
 // 重开期间配合 withForcedEncoding 锁定内核解码编码，使重开直接按目标编码打开。
+
+// 正在由扩展自身执行“关闭→重开”的 uri：期间的 close 事件不能清已尝试指纹
+const reopeningUris = new Set<string>();
+
 async function reopenDisplayedCorrectly(
   uri: vscode.Uri,
   expectedText: string,
   maxAttempts = 2,
   fast = false,
-  expectedEncIds?: string[]
+  expectedEncIds?: string[],
+  skipInitialCheck = false
 ): Promise<boolean> {
   // 有未保存修改时拒绝（避免丢失用户编辑）
   const d0 = findByUri(uri);
@@ -266,12 +332,70 @@ async function reopenDisplayedCorrectly(
   // 已经正确显示（打开时已被内核猜对）。
   // 多轮询几次：文档刚打开可能尚未加载完，立即判定会误判并触发无谓的重开刷新
   // 批量场景用 fast 档：文件多，缩短单个文件的队列耗时
-  if (await displayedOK(fast ? 4 : 10)) {
+  if (
+    !skipInitialCheck &&
+    (await displayedOK(fast ? 4 : 10))
+  ) {
     L(`显示已正确：${uri.fsPath}`);
     return true;
   }
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  // 文件不可读时不要关闭标签（否则关闭后可能无法恢复，焦点跳到别的文件）
+  if (!fs.existsSync(uri.fsPath)) {
+    L(`放弃重开：文件不存在 ${uri.fsPath}`);
+    return false;
+  }
+
+  // 记录用户当前焦点、目标文件原有分栏；关闭重开后恢复，避免标签消失或跳到其他文件
+  const activeBefore = vscode.window.activeTextEditor;
+  const prevActiveDoc = activeBefore?.document;
+  const prevActiveCol = activeBefore?.viewColumn;
+  const prevActiveIsTarget =
+    activeBefore?.document.uri.toString() === uri.toString();
+  const targetColumns = [
+    ...new Set(
+      vscode.window.tabGroups.all
+        .filter((g) =>
+          g.tabs.some(
+            (t) =>
+              t.input instanceof vscode.TabInputText &&
+              t.input.uri.toString() === uri.toString()
+          )
+        )
+        .map((g) => g.viewColumn)
+    ),
+  ];
+  const primaryColumn =
+    (prevActiveIsTarget ? prevActiveCol : undefined) ??
+    targetColumns[0] ??
+    vscode.ViewColumn.Active;
+
+  const restorePreviousFocus = async (): Promise<void> => {
+    if (prevActiveIsTarget || !prevActiveDoc) {
+      return;
+    }
+    const stillOpen = findByUri(prevActiveDoc.uri);
+    if (!stillOpen) {
+      return;
+    }
+    // 不判断“当前 activeTextEditor 是否已经是它”：后台标签重开可能已在同组内
+    // 切换了可见标签，这里强制把用户原来的标签重新显示并聚焦，彻底避免跳转
+    try {
+      await vscode.window.showTextDocument(stillOpen, {
+        viewColumn: prevActiveCol,
+        preserveFocus: false,
+        preview: false,
+      });
+      L(`已恢复原焦点：${prevActiveDoc.uri.fsPath}`);
+    } catch (e) {
+      L(`恢复原焦点失败: ${String(e)}`);
+    }
+  };
+
+  const key = uri.toString();
+  reopeningUris.add(key);
+  try {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     // 关闭该 uri 的所有标签页，释放旧解码缓存的文档模型。
     // tabGroups.close 后台关闭全程不抢焦点（修复“异常跳转文件”）
     let closed = 0;
@@ -293,8 +417,8 @@ async function reopenDisplayedCorrectly(
     // 等待旧文档模型真正销毁（textDocuments 中不再包含该 uri），
     // 未释放就重开会命中旧缓存，导致重开无效、反复刷新
     let released = false;
-    for (let i = 0; i < 20; i++) {
-      await sleep(150);
+    for (let i = 0; i < 15; i++) {
+      await sleep(120);
       if (!findByUri(uri)) {
         released = true;
         break;
@@ -307,20 +431,123 @@ async function reopenDisplayedCorrectly(
     let reopened = false;
     try {
       const nd = await vscode.workspace.openTextDocument(uri);
-      await vscode.window.showTextDocument(nd, { preview: false });
-      reopened = true;
+      // 先按原分栏全部恢复，全部用 preserveFocus，避免后台标签抢焦点
+      const cols = targetColumns.length > 0 ? targetColumns : [primaryColumn];
+      for (const col of cols) {
+        try {
+          await vscode.window.showTextDocument(nd, {
+            viewColumn: col,
+            preserveFocus: true,
+            preview: false,
+          });
+          reopened = true;
+        } catch (e) {
+          L(`重开到第 ${col} 列失败（第${attempt}次）: ${String(e)}`);
+        }
+      }
+      // 原本就在看这个文件时才切回前台；否则保留用户当前焦点
+      if (prevActiveIsTarget) {
+        try {
+          await vscode.window.showTextDocument(nd, {
+            viewColumn: primaryColumn,
+            preserveFocus: false,
+            preview: false,
+          });
+          reopened = true;
+        } catch (e) {
+          L(`切回目标标签失败（第${attempt}次）: ${String(e)}`);
+        }
+      }
     } catch (e) {
       L(`重开异常（第${attempt}次）: ${String(e)}`);
     }
     if (reopened && (await displayedOK(fast ? 10 : 20))) {
       L(`第${attempt}次关闭重开后显示正确：${uri.fsPath}`);
+      await restorePreviousFocus();
       return true;
     }
     L(`第${attempt}次关闭重开后仍未正确显示：${uri.fsPath}`);
+    }
+  } finally {
+    reopeningUris.delete(key);
   }
 
+  // 失败兜底：至少把目标标签恢复出来，避免“关闭后消失、跳到其他文件”
+  let fallbackOpened = false;
+  try {
+    const d =
+      findByUri(uri) ?? (await vscode.workspace.openTextDocument(uri));
+    await vscode.window.showTextDocument(d, {
+      viewColumn: primaryColumn,
+      preserveFocus: !prevActiveIsTarget,
+      preview: false,
+    });
+    fallbackOpened = true;
+  } catch (e) {
+    L(`重开失败后按原分栏恢复标签异常: ${String(e)}`);
+  }
+  if (!fallbackOpened) {
+    try {
+      const d =
+        findByUri(uri) ?? (await vscode.workspace.openTextDocument(uri));
+      await vscode.window.showTextDocument(d, {
+        viewColumn: vscode.ViewColumn.Active,
+        preserveFocus: !prevActiveIsTarget,
+        preview: false,
+      });
+      fallbackOpened = true;
+    } catch (e) {
+      L(`尝试在当前分栏恢复标签也失败: ${String(e)}`);
+    }
+  }
+  if (fallbackOpened) {
+    L(`重开失败，但已恢复目标标签：${uri.fsPath}`);
+  } else {
+    vscode.window.showWarningMessage(
+      `编码重开失败，且无法恢复 ${path.basename(uri.fsPath)} 的标签，请从资源管理器重新打开`
+    );
+  }
+  await restorePreviousFocus();
   L(`全部重开策略失败：${uri.fsPath}`);
   return false;
+}
+
+// 转换失败回滚：写回原始字节并按原编码重开，使磁盘与视图都恢复到转换前状态。
+// 仅用于“数据层失败”（写后校验不符）；视图刷新失败不回滚，避免把已成功转换的文件翻回去。
+async function rollbackToOriginal(
+  uri: vscode.Uri,
+  originalBytes: Buffer,
+  sourceEnc: DetectedEncoding,
+  originalText: string
+): Promise<boolean> {
+  if (!writeFileAtomic(uri.fsPath, originalBytes)) {
+    L(`回滚失败：无法写回原始字节 ${uri.fsPath}`);
+    return false;
+  }
+  L(
+    `已写回原始字节（${originalBytes.length} 字节，原编码 ${sourceEnc}），准备按原编码重开`
+  );
+  await sleep(200); // 等文件监听处理完外部写入
+  let ok = false;
+  try {
+    await enqueueAuto(async () => {
+      // UTF-8 BOM 文件由 BOM 保证解码正确，无需锁定；GB 系需锁定，避免短中文文件再次被猜错
+      ok =
+        sourceEnc === "utf-8"
+          ? await reopenDisplayedCorrectly(uri, originalText, 1, true, [
+              "utf8bom",
+              "utf8",
+              "utf-8",
+            ])
+          : await withForcedEncoding(metaOf(sourceEnc).forced, () =>
+              reopenDisplayedCorrectly(uri, originalText, 1, true, metaOf(sourceEnc).ids)
+            );
+    });
+  } catch (e) {
+    L(`回滚后重开异常: ${String(e)}`);
+    ok = false;
+  }
+  return ok;
 }
 
 // 转换互斥锁：手动单文件转换与批量转换共用。
@@ -366,7 +593,7 @@ async function doConvert(targetEnc: string): Promise<void> {
 
   const filePath = doc.uri.fsPath;
 
-  // 1) 检测文件真实编码
+  // 1) 读取原始字节并留存：后续任何校验失败都用它回滚，保证文件不被破坏
   let bytes: Buffer;
   try {
     bytes = fs.readFileSync(filePath);
@@ -383,33 +610,64 @@ async function doConvert(targetEnc: string): Promise<void> {
     );
     return;
   }
+  if (
+    (targetEnc === "utf8" && (srcEnc === "utf8" || srcEnc === "utf-8")) ||
+    (targetEnc === "gb2312" && srcEnc === "gb2312")
+  ) {
+    vscode.window.showInformationMessage(
+      `当前文件已是 ${metaOf(targetEnc).label}，无需转换`
+    );
+    return;
+  }
   const text = decodeByDetect(filePath, srcEnc);
   if (text === null) {
     vscode.window.showErrorMessage(`读取源文件失败（编码：${srcEnc}）`);
     return;
   }
 
-  // 3) 以目标编码写回（UTF-8 不写 BOM）
-  if (!writeFileWithEncoding(filePath, text, targetEnc)) {
-    vscode.window.showErrorMessage(`切换为 ${metaOf(targetEnc).label} 失败`);
+  // 3) 编码并有损校验：目标编码无法完整表示原文时直接中止，磁盘一字不动
+  const encoded = encodeExact(text, metaOf(targetEnc).iconv);
+  if (encoded === null) {
+    L(`转换中止（有损）：${filePath} ${srcEnc} → ${targetEnc}`);
+    showLogMsg(
+      `${metaOf(targetEnc).label} 无法表示文件中的部分字符（如生僻字、特殊符号），转换会丢字。` +
+        `已中止转换，原文件未做任何改动。`,
+      "warn"
+    );
+    return;
+  }
+
+  // 4) 原子写：临时文件 + 改名覆盖，写失败时原文件保持完整
+  if (!writeFileAtomic(filePath, encoded)) {
+    vscode.window.showErrorMessage(
+      `切换为 ${metaOf(targetEnc).label} 失败（写入被拒绝或磁盘异常），原文件未改动`
+    );
+    return;
+  }
+
+  // 5) 写后校验：重新读盘解码必须与源文本完全一致；不符立即自动回滚
+  if (!verifyWritten(filePath, text, metaOf(targetEnc).iconv)) {
+    L(`写后校验失败，自动回滚：${filePath} ${srcEnc} → ${targetEnc}`);
+    const restored = await rollbackToOriginal(doc.uri, bytes, srcEnc, text);
+    showLogMsg(
+      restored
+        ? `转换为 ${metaOf(targetEnc).label} 后校验失败，已自动恢复原始内容与原编码。`
+        : `转换为 ${metaOf(targetEnc).label} 后校验失败；已写回原始内容，但视图未能自动刷新。请关闭该文件后重新打开。`,
+      "error"
+    );
     return;
   }
 
   // 转换成功后记录新指纹，避免自动检测重复干预
   autoDone.set(doc.uri.toString(), diskFingerprint(doc.uri));
-
-  // 写盘后立即复检磁盘编码（排查外部同步/回写类异常，保留诊断证据）
-  try {
-    const rb = fs.readFileSync(filePath);
-    L(`写盘复检：磁盘编码=${detectEncoding(rb)}，字节数=${rb.length}`);
-  } catch {
-    // 忽略
-  }
+  L(
+    `写盘校验通过：${filePath}（${encoded.length} 字节，${metaOf(targetEnc).label}）`
+  );
 
   // 等待文件监听处理完外部写入，再关闭重开触发重新解码
-  await sleep(400);
+  await sleep(200);
 
-  // 4) 关闭重开并验证显示内容（走串行队列：与自动重开/批量转换互斥）。
+  // 6) 关闭重开并验证显示内容（走串行队列：与自动重开/批量转换互斥）。
   //    重开期间临时锁定内核解码编码为目标编码，重开不依赖猜测、直接正确显示
   L(`转换完成：${filePath} ${srcEnc} → ${targetEnc}，开始重开验证`);
   let ok = false;
@@ -431,7 +689,7 @@ async function doConvert(targetEnc: string): Promise<void> {
     return;
   }
 
-  // 5) 刷新按键显示（文件编码已改变）
+  // 7) 刷新按键显示（文件编码已改变）
   await updateContext();
   vscode.window.showInformationMessage(
     `已切换为 ${metaOf(targetEnc).label} 并保存`
@@ -450,8 +708,7 @@ async function updateContext(): Promise<void> {
     !editor.document.isUntitled &&
     editor.document.uri.scheme === "file"
   ) {
-    const lower = editor.document.uri.fsPath.toLowerCase();
-    isSource = lower.endsWith(".c") || lower.endsWith(".h");
+    isSource = isSourceFile(editor.document.uri.fsPath);
     try {
       const bytes = fs.readFileSync(editor.document.uri.fsPath);
       const enc = detectEncoding(bytes);
@@ -475,9 +732,9 @@ async function updateContext(): Promise<void> {
 
 // ===== 自动检测：打开 GB2312/GBK 文件时自动按正确编码重开，避免乱码 =====
 
-// 已处理指纹表：uri → “磁盘大小:mtimeMs”。
-// 重开后会再次触发 onDidOpenTextDocument（同一个文件、同样字节），
-// 指纹相同则跳过 —— 防止反复重开的根本手段。
+// 已尝试指纹表：uri → “磁盘大小:mtimeMs”。
+// 仅用于抑制“同一内容反复重开失败”的事件风暴，不作为永久跳过依据：
+// 用户关闭文件后清除（扩展自身关闭由 reopeningUris 排除），再次打开会重新检测。
 const autoDone = new Map<string, string>();
 
 function diskFingerprint(uri: vscode.Uri): string {
@@ -500,40 +757,55 @@ function enqueueAuto(task: () => Promise<void>): Promise<void> {
 // ===== 重开期间临时锁定内核解码编码 =====
 // 内核重开/重读文件时会重新猜测编码，对短中文文件不稳定（可能猜成 utf8）。
 // 此 helper 在重开期间临时关闭自动猜测并把 files.encoding 设为目标编码，
-// 使重开 100% 按目标编码解码，结束后立即恢复原设置。
-// 注意：ensureWorkspaceEncoding 会把回退编码写在【工作区级】，而工作区设置
-// 覆盖全局设置——锁定必须同时覆盖 Global+Workspace 两个层级，否则会被
-// 工作区级 gb2312 压掉导致“转换到 UTF-8 后重开锁定失效”。
+// 使重开按目标编码解码，结束后恢复原设置。
+// 优先只改工作区级（不污染其他窗口）；没有工作区时退回全局级临时锁定。
+// 只在生效值确实不同时才写，避免每次重开产生大量配置写入。
 async function withForcedEncoding<T>(
   target: string,
   fn: () => Promise<T>
 ): Promise<T> {
   const filesCfg = vscode.workspace.getConfiguration("files");
   const forced = metaOf(target).forced;
-  // 记录两个层级的原值（undefined = 该层级未设置，恢复时传 undefined 即删除）
-  const prevGuessG = filesCfg.inspect<boolean>("autoGuessEncoding")?.globalValue;
-  const prevGuessW = filesCfg.inspect<boolean>("autoGuessEncoding")?.workspaceValue;
-  const prevEncG = filesCfg.inspect<string>("encoding")?.globalValue;
-  const prevEncW = filesCfg.inspect<string>("encoding")?.workspaceValue;
+  const hasWorkspace = !!vscode.workspace.workspaceFolders?.length;
+  const level = hasWorkspace
+    ? vscode.ConfigurationTarget.Workspace
+    : vscode.ConfigurationTarget.Global;
+  const guessInspect = filesCfg.inspect<boolean>("autoGuessEncoding");
+  const encInspect = filesCfg.inspect<string>("encoding");
+  // 记录被修改层级的原值（undefined = 该层级未设置，恢复时传 undefined 即删除）
+  const prevGuess = hasWorkspace
+    ? guessInspect?.workspaceValue
+    : guessInspect?.globalValue;
+  const prevEnc = hasWorkspace
+    ? encInspect?.workspaceValue
+    : encInspect?.globalValue;
+  const needGuess = filesCfg.get<boolean>("autoGuessEncoding") !== false;
+  const needEnc = filesCfg.get<string>("encoding") !== forced;
   try {
-    await filesCfg.update("autoGuessEncoding", false, vscode.ConfigurationTarget.Global);
-    await filesCfg.update("autoGuessEncoding", false, vscode.ConfigurationTarget.Workspace);
-    await filesCfg.update("encoding", forced, vscode.ConfigurationTarget.Global);
-    await filesCfg.update("encoding", forced, vscode.ConfigurationTarget.Workspace);
-    L(`已临时锁定重开编码为 ${forced}（Global+Workspace 双层级）`);
+    if (needGuess) {
+      await filesCfg.update("autoGuessEncoding", false, level);
+    }
+    if (needEnc) {
+      await filesCfg.update("encoding", forced, level);
+    }
+    L(
+      `已临时锁定重开编码为 ${forced}（${hasWorkspace ? "工作区" : "全局"}级，关闭自动猜测：${needGuess ? "是" : "否"}）`
+    );
   } catch (e) {
-    L(`锁定重开编码失败（按猜测重开）: ${String(e)}`);
+    L(`锁定重开编码失败（按当前设置重开）: ${String(e)}`);
   }
   try {
     return await fn();
   } finally {
     try {
-      await filesCfg.update("autoGuessEncoding", prevGuessG ?? true, vscode.ConfigurationTarget.Global);
-      await filesCfg.update("autoGuessEncoding", prevGuessW, vscode.ConfigurationTarget.Workspace);
-      await filesCfg.update("encoding", prevEncG, vscode.ConfigurationTarget.Global);
-      await filesCfg.update("encoding", prevEncW, vscode.ConfigurationTarget.Workspace);
+      if (needEnc) {
+        await filesCfg.update("encoding", prevEnc, level);
+      }
+      if (needGuess) {
+        await filesCfg.update("autoGuessEncoding", prevGuess, level);
+      }
       L(
-        `已恢复编码设置（guess: 全局=${prevGuessG ?? "默认"}/工作区=${prevGuessW ?? "未设"}, encoding: 全局=${prevEncG ?? "默认"}/工作区=${prevEncW ?? "未设"}）`
+        `已恢复编码设置（${hasWorkspace ? "工作区" : "全局"}级：guess=${prevGuess ?? "未设"}, encoding=${prevEnc ?? "未设"}）`
       );
     } catch (e) {
       L(`恢复编码设置失败: ${String(e)}`);
@@ -543,12 +815,9 @@ async function withForcedEncoding<T>(
 
 function scheduleAutoReopen(uri: vscode.Uri): void {
   enqueueAuto(async () => {
-    await sleep(250); // 等待打开事件尘埃落定
+    await sleep(80); // 打开事件后文档已就绪；缩短等待，避免多文件排队时累积延迟
     const key = uri.toString();
     const fp = diskFingerprint(uri);
-    if (autoDone.get(key) === fp) {
-      return; // 已处理过且文件未变化
-    }
     const d = findByUri(uri);
     if (!d || d.isDirty || d.uri.scheme !== "file") {
       return;
@@ -574,12 +843,17 @@ function scheduleAutoReopen(uri: vscode.Uri): void {
         if (normalizeText(d.getText()) === normalizeText(utf8Text)) {
           return; // 视图与磁盘一致（内核猜对），无需干预
         }
-        // 先登记指纹（无论成败），防止重开事件风暴期间反复触发
+        // 同一内容已尝试且失败过：跳过，避免事件风暴；关闭文件后指纹会清除，可重试
+        if (autoDone.get(key) === fp) {
+          L(`UTF-8 纠偏已尝试过且内容未变，跳过：${uri.fsPath}`);
+          return;
+        }
         autoDone.set(key, fp);
         L(`磁盘为 UTF-8 但视图不匹配（内核疑按 GB 误读），自动重开纠偏：${uri.fsPath}`);
-        // 只试 1 轮：失败不循环抢焦点，保留手动按钮兜底
+        // 只试 1 轮：失败不循环抢焦点，保留手动按钮兜底。
+        // 前面已确认视图不匹配，跳过重复的初始轮询，直接快速重开
         const ok = await withForcedEncoding("utf8", () =>
-          reopenDisplayedCorrectly(uri, utf8Text, 1, false, metaOf("utf8").ids)
+          reopenDisplayedCorrectly(uri, utf8Text, 1, true, metaOf("utf8").ids, true)
         );
         if (ok) {
           await updateContext();
@@ -594,12 +868,22 @@ function scheduleAutoReopen(uri: vscode.Uri): void {
       L(`自动检测解码失败：${uri.fsPath}`);
       return;
     }
-    // 先登记（无论成败），防止事件风暴期间反复重试
+    // 视图已与磁盘一致（内核猜对）时无需重开，也避免无谓的配置锁定
+    if (normalizeText(d.getText()) === normalizeText(text)) {
+      L(`显示已正确：${uri.fsPath} (${enc})`);
+      return;
+    }
+    if (autoDone.get(key) === fp) {
+      L(`GB 重开已尝试过且内容未变，跳过：${uri.fsPath}`);
+      return;
+    }
     autoDone.set(key, fp);
     L(`检测到 GB 编码文件，尝试自动重开：${uri.fsPath} (${enc})`);
-    // 自动检测场景只尝试 1 轮：失败不再循环抢焦点，保留手动按钮兜底
-    const ok = await withForcedEncoding("gb2312", () =>
-      reopenDisplayedCorrectly(uri, text, 1, false, metaOf("gb2312").ids)
+    // 自动检测场景只尝试 1 轮：失败不再循环抢焦点，保留手动按钮兜底。
+    // 按实际检测值锁定（gbk 不能被 gb2312 覆盖，否则含 GBK 扩展字符的文件必然校验失败）；
+    // 前面已确认视图不匹配，跳过初始轮询并使用 fast 档缩短重开验证
+    const ok = await withForcedEncoding(enc, () =>
+      reopenDisplayedCorrectly(uri, text, 1, true, metaOf(enc).ids, true)
     );
     if (ok) {
       await updateContext();
@@ -633,6 +917,12 @@ const TARGET_META: Record<string, EncMeta> = {
     forced: "utf8",
     ids: ["utf8", "utf-8", "utf8bom"],
   },
+  gbk: {
+    label: "GBK",
+    iconv: "gbk",
+    forced: "gbk",
+    ids: ["gbk", "gb2312", "gb18030"],
+  },
   gb2312: {
     label: "GB2312",
     iconv: "gb2312",
@@ -664,12 +954,11 @@ async function runBatchConvert(target: string): Promise<void> {
   }
   convertBusy = true;
   const exclude = new Set(
-    ((vscode.workspace.getConfiguration("encoding-switcher.batch").get<string[]>("exclude")) ?? [
-      "output",
-      "node_modules",
-      ".git",
-      ".vscode",
-    ]).map((s) => s.toLowerCase())
+    (
+      vscode.workspace
+        .getConfiguration("encoding-switcher.batch")
+        .get<string[]>("exclude") ?? []
+    ).map((s) => s.toLowerCase())
   );
   const targetLabel = metaOf(target).label;
   try {
@@ -712,7 +1001,13 @@ async function runBatchConvert(target: string): Promise<void> {
     );
 
     // 2) 逐文件检测分类
-    const jobs: { uri: vscode.Uri; text: string }[] = [];
+    //    original 留存原始字节用于写后校验失败时回滚；encoded 为预编码结果，避免写两遍
+    const jobs: {
+      uri: vscode.Uri;
+      text: string;
+      encoded: Buffer;
+      original: Buffer;
+    }[] = [];
     let skippedSame = 0;
     const skippedUnknown: string[] = [];
     const corrupted: string[] = [];
@@ -751,14 +1046,14 @@ async function runBatchConvert(target: string): Promise<void> {
           skippedSame++;
           continue;
         }
-        // round-trip 有损检测（仅降位转换需要：如 UTF-8→GB2312、GBK→GB2312）
-        const reEncoded = iconv.encode(text, target);
-        const roundTrip = iconv.decode(reEncoded, target);
-        if (roundTrip !== text) {
+        // 有损检测（仅降位转换需要：如 UTF-8→GB2312、GBK→GB2312）：
+        // 目标编码无法完整表示原文时跳过，绝不静默写 '?' 丢字
+        const encoded = encodeExact(text, metaOf(target).iconv);
+        if (encoded === null) {
           lossy.push(uri.fsPath);
           continue;
         }
-        jobs.push({ uri, text });
+        jobs.push({ uri, text, encoded, original: bytes });
       } catch (e) {
         errors.push(`${uri.fsPath}: ${String(e)}`);
       }
@@ -788,15 +1083,28 @@ async function runBatchConvert(target: string): Promise<void> {
     // 批量开始即自动复位为“此文件”（范围状态不持久化，防下次误触批量）
     setScopeBatch(false);
 
-    // 4) 执行转换（按源解码文本以目标编码写回 → 登记指纹防重复干预）
+    // 4) 执行转换（原子写 + 写后校验，校验不符立即写回原始字节）
     const converted: { uri: vscode.Uri; text: string }[] = [];
+    const rolledBack: string[] = [];
     for (const j of jobs) {
       try {
-        if (!writeFileWithEncoding(j.uri.fsPath, j.text, target)) {
-          errors.push(`${j.uri.fsPath}: 写入失败`);
+        if (!writeFileAtomic(j.uri.fsPath, j.encoded)) {
+          errors.push(`${j.uri.fsPath}: 写入失败（原文件未改动）`);
           continue;
         }
-        autoDone.set(j.uri.toString(), diskFingerprint(j.uri));
+        if (!verifyWritten(j.uri.fsPath, j.text, metaOf(target).iconv)) {
+          // 写入成功但读回不一致（外部占用/同步软件改写等）：回滚到原始字节与原编码
+          if (writeFileAtomic(j.uri.fsPath, j.original)) {
+            rolledBack.push(j.uri.fsPath);
+            L(`批量转换写后校验失败，已回滚为原编码：${j.uri.fsPath}`);
+          } else {
+            errors.push(
+              `${j.uri.fsPath}: 写后校验失败且回滚失败，请从版本控制恢复`
+            );
+            L(`批量转换写后校验失败且回滚失败：${j.uri.fsPath}`);
+          }
+          continue;
+        }
         converted.push(j);
         L(`批量转换完成：${j.uri.fsPath} → ${targetLabel}`);
       } catch (e) {
@@ -839,13 +1147,20 @@ async function runBatchConvert(target: string): Promise<void> {
     }
 
     // 6) 汇总
+    const rollbackNote =
+      rolledBack.length > 0 ? `，校验失败已自动回滚 ${rolledBack.length}` : "";
     const msg =
-      `批量转换完成：成功 ${converted.length}，失败 ${errors.length}。` +
+      `批量转换完成：成功 ${converted.length}，失败 ${errors.length}${rollbackNote}。` +
       `跳过：已是 ${targetLabel} ${skippedSame}、未知编码 ${skippedUnknown.length}、损坏 ${corrupted.length}、有损 ${lossy.length}、未保存 ${dirty.length}。` +
       `已打开文件将自动刷新显示。`;
     L(`批量转换汇总：${msg}`);
     if (errors.length > 0) {
       L(`批量转换失败明细：\n${errors.join("\n")}`);
+    }
+    if (rolledBack.length > 0) {
+      L(
+        `写后校验失败、已恢复原编码与原始内容的文件：\n${rolledBack.join("\n")}`
+      );
     }
     if (corrupted.length > 0) {
       L(`损坏文件（解码含乱码替换符，请人工检查，勿直接保存覆盖）：\n${corrupted.join("\n")}`);
@@ -873,8 +1188,9 @@ async function runBatchConvert(target: string): Promise<void> {
 export function activate(context: vscode.ExtensionContext) {
   log = vscode.window.createOutputChannel("编码切换器");
   context.subscriptions.push(log);
-  // 诊断日志镜像：输出面板不落盘时，从临时文件仍可取证
-  logFile = path.join(os.tmpdir(), "encoding-switcher-diag.log");
+  // 诊断日志镜像：输出面板不落盘时，从临时文件仍可取证；
+  // 旧文件/超大文件在初始化时清理，运行中超过上限自动截断
+  logFile = initLogFile();
   L("扩展已激活（诊断镜像：" + logFile + "）");
 
   // ===== 键1 范围切换：此文件 ↔ 整个文件夹全部（仅会话内有效，不持久化） =====
@@ -900,15 +1216,17 @@ export function activate(context: vscode.ExtensionContext) {
     }),
     vscode.commands.registerCommand("encoding-switcher.toggleToGb2312", () => {
       runConvert("gb2312");
+    }),
+    vscode.commands.registerCommand("encoding-switcher.clearLog", () => {
+      clearLog();
+      vscode.window.showInformationMessage("诊断日志已清理");
     })
   );
 
   // 键1 初始状态：此文件（默认）
   setScopeBatch(false);
 
-  // 启用内核“自动猜测编码”（重开时正确解码的前提）
-  void ensureAutoGuessEncoding();
-  // 工作区回退编码 gb2312：短中文 GB 文件防乱码根治
+  // 工作区回退编码（默认关闭，需显式启用）：短中文 GB 文件防乱码
   void ensureWorkspaceEncoding();
   // 保存拦截：乱码视图禁止写盘
   registerSaveGuard(context);
@@ -933,8 +1251,17 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument((doc) => {
       scheduleContextUpdate();
-      if (doc.uri.scheme === "file") {
+      // 自动检测只处理 .c/.h，避免打开 CSV/TXT 等文件时被关标签重开、抢焦点
+      if (doc.uri.scheme === "file" && isSourceFile(doc.uri.fsPath)) {
         scheduleAutoReopen(doc.uri);
+      }
+    }),
+    // 用户关闭文件后清掉“已尝试”指纹：下次重新打开会重新检测；
+    // 扩展自身重开产生的 close 不清（由 reopeningUris 排除），避免事件风暴
+    vscode.workspace.onDidCloseTextDocument((doc) => {
+      const key = doc.uri.toString();
+      if (!reopeningUris.has(key)) {
+        autoDone.delete(key);
       }
     })
   );
@@ -942,7 +1269,7 @@ export function activate(context: vscode.ExtensionContext) {
   // 覆盖编辑器启动时恢复的已打开标签（不触发 onDidOpenTextDocument）
   setTimeout(() => {
     for (const doc of vscode.workspace.textDocuments) {
-      if (doc.uri.scheme === "file") {
+      if (doc.uri.scheme === "file" && isSourceFile(doc.uri.fsPath)) {
         scheduleAutoReopen(doc.uri);
       }
     }
@@ -952,4 +1279,7 @@ export function activate(context: vscode.ExtensionContext) {
   updateContext();
 }
 
-export function deactivate() {}
+export function deactivate() {
+  // 正常停用/重载时删除临时诊断镜像，避免日志长期残留
+  clearLog();
+}

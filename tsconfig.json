@@ -5,6 +5,7 @@
     "lib": ["ES2020"],
     "outDir": "dist",
     "rootDir": "src",
+    "noEmit": true,
     "sourceMap": true,
     "strict": true,
     "esModuleInterop": true,

@@ -1,9 +1,9 @@
-# ±àÂëÇĞ»»Æ÷¶àÄ¿±ê²¿Êğ½Å±¾
-# ÓÃ·¨£º
-#   .\deploy.ps1                  # ²¿Êğµ½ËùÓĞÒÑ¼ì²âµ½µÄ IDE£¨trae/vscode/codebuddy£©
-#   .\deploy.ps1 -Targets trae    # Ö»²¿Êğµ½ Trae
+# ç¼–ç åˆ‡æ¢å™¨å¤šç›®æ ‡éƒ¨ç½²è„šæœ¬
+# ç”¨æ³•ï¼š
+#   .\deploy.ps1                  # éƒ¨ç½²åˆ°æ‰€æœ‰å·²æ£€æµ‹åˆ°çš„ IDEï¼ˆtrae/vscode/codebuddyï¼‰
+#   .\deploy.ps1 -Targets trae    # åªéƒ¨ç½²åˆ° Trae
 #   .\deploy.ps1 -Targets vscode,codebuddy
-# Ç°ÖÃ£ºÏÈÖ´ĞĞ¹¹½¨£¨npm run build£©£¬½Å±¾Ö»¸ºÔğ¿½±´ÓëÇåÀí¾É°æ±¾¡£
+# å‰ç½®ï¼šå…ˆæ‰§è¡Œæ„å»ºï¼ˆnpm run buildï¼‰ï¼Œè„šæœ¬åªè´Ÿè´£æ‹·è´ä¸æ¸…ç†æ—§ç‰ˆæœ¬ã€‚
 param(
     [string[]]$Targets = @("trae", "vscode", "codebuddy")
 )
@@ -11,58 +11,69 @@ param(
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 
-# ¶ÁÈ¡°æ±¾ºÅ£¬Ä¿±êÄ¿Â¼Í³Ò»ÓÃ "·¢²¼Õß.Ãû³Æ-°æ±¾" ¹æ·¶ÃüÃû
+# è¯»å–ç‰ˆæœ¬å·ï¼Œç›®æ ‡ç›®å½•ç»Ÿä¸€ç”¨ "å‘å¸ƒè€….åç§°-ç‰ˆæœ¬" è§„èŒƒå‘½å
 $pkg = Get-Content (Join-Path $root "package.json") -Raw -Encoding UTF8 | ConvertFrom-Json
 $ver = $pkg.version
 $extId = "$($pkg.publisher).$($pkg.name)"
 
-# ¹¹½¨²úÎï¼ì²é£¨È±ÔòÌáÊ¾ÏÈ¹¹½¨£©
+# æ„å»ºäº§ç‰©æ£€æŸ¥ï¼ˆç¼ºåˆ™æç¤ºå…ˆæ„å»ºï¼‰
 $distJs = Join-Path $root "dist\extension.js"
 if (-not (Test-Path $distJs)) {
-    Write-Host "[´íÎó] Î´ÕÒµ½ $distJs £¬ÇëÏÈÖ´ĞĞ: npm run build" -ForegroundColor Red
+    Write-Host "[é”™è¯¯] æœªæ‰¾åˆ° $distJs ï¼Œè¯·å…ˆæ‰§è¡Œ: npm run build" -ForegroundColor Red
     exit 1
 }
 
-# Èı¸ö IDE µÄÓÃ»§¼¶À©Õ¹Ä¿Â¼£¨Ä¿Â¼´æÔÚ = ¸Ã IDE ÒÑ°²×°¹ı£©
+# ä¸‰ä¸ª IDE çš„ç”¨æˆ·çº§æ‰©å±•ç›®å½•ï¼ˆç›®å½•å­˜åœ¨ = è¯¥ IDE å·²å®‰è£…è¿‡ï¼‰
+# CodeBuddy å›½å†…ç‰ˆå®é™…ä½¿ç”¨ .codebuddycnï¼Œæ—§è·¯å¾„ .codebuddy ä½œä¸ºå…¼å®¹å›é€€
+$codebuddyBase = Join-Path $env:USERPROFILE ".codebuddycn\extensions"
+if (-not (Test-Path $codebuddyBase)) {
+    $codebuddyBase = Join-Path $env:USERPROFILE ".codebuddy\extensions"
+}
 $ideMap = @{
     "trae"      = Join-Path $env:USERPROFILE ".trae-cn\extensions"
     "vscode"    = Join-Path $env:USERPROFILE ".vscode\extensions"
-    "codebuddy" = Join-Path $env:USERPROFILE ".codebuddy\extensions"
+    "codebuddy" = $codebuddyBase
 }
 
-# ´ı¿½±´ÎÄ¼ş£ºÇåµ¥ + ´ò°ü²úÎï + Í¼±ê×ÊÔ´£¨esbuild ÒÑ°Ñ iconv-lite ´ò½øµ¥ÎÄ¼ş£¬ÎŞĞè node_modules£©
+# å¾…æ‹·è´æ–‡ä»¶ï¼šæ¸…å• + æ‰“åŒ…äº§ç‰© + å›¾æ ‡èµ„æºï¼ˆesbuild å·²æŠŠ iconv-lite æ‰“è¿›å•æ–‡ä»¶ï¼Œæ— éœ€ node_modulesï¼‰
 $filesToCopy = @(
     @{ Src = Join-Path $root "package.json"; DestSub = "" },
     @{ Src = $distJs;                        DestSub = "dist" },
     @{ Src = Join-Path $root "resources\icon.png";         DestSub = "resources" },
     @{ Src = Join-Path $root "resources\scope-file.svg";   DestSub = "resources" },
-    @{ Src = Join-Path $root "resources\scope-folder.svg"; DestSub = "resources" }
+    @{ Src = Join-Path $root "resources\scope-folder.svg"; DestSub = "resources" },
+    @{ Src = Join-Path $root "resources\scope-file-light.svg";   DestSub = "resources" },
+    @{ Src = Join-Path $root "resources\scope-folder-light.svg"; DestSub = "resources" }
 )
 
 foreach ($t in $Targets) {
     if (-not $ideMap.ContainsKey($t)) {
-        Write-Host "[$t] Î´ÖªÄ¿±ê£¬Ìø¹ı£¨¿ÉÓÃ: trae / vscode / codebuddy£©" -ForegroundColor Yellow
+        Write-Host "[$t] æœªçŸ¥ç›®æ ‡ï¼Œè·³è¿‡ï¼ˆå¯ç”¨: trae / vscode / codebuddyï¼‰" -ForegroundColor Yellow
         continue
     }
     $base = $ideMap[$t]
     if (-not (Test-Path $base)) {
-        Write-Host "[$t] Î´°²×°£¨$base ²»´æÔÚ£©£¬Ìø¹ı" -ForegroundColor Yellow
+        Write-Host "[$t] æœªå®‰è£…ï¼ˆ$base ä¸å­˜åœ¨ï¼‰ï¼Œè·³è¿‡" -ForegroundColor Yellow
         continue
     }
 
-    # ÇåÀí±¾À©Õ¹µÄÈ«²¿¾É°æ±¾Ä¿Â¼£¬±ÜÃâÍ¬ id Í¬°æ±¾Ë«Ä¿Â¼³åÍ»
-    $old = Get-ChildItem $base -Directory -Filter "$extId-*" -ErrorAction SilentlyContinue
+    # æ¸…ç†æœ¬æ‰©å±•çš„å…¨éƒ¨æ—§ç‰ˆæœ¬ç›®å½•ï¼ˆå«æ”¹åå‰çš„ leoy å‘å¸ƒè€…ç›®å½•ï¼‰ï¼Œé¿å…åŒ id å¤šç›®å½•å†²çª
+    $old = @()
+    foreach ($prefix in @("$extId-", "leoy.encoding-switcher-")) {
+        $old += Get-ChildItem $base -Directory -Filter "$prefix*" -ErrorAction SilentlyContinue
+    }
+    $old = $old | Sort-Object FullName -Unique
     foreach ($o in $old) {
         try {
             Remove-Item $o.FullName -Recurse -Force
-            Write-Host "[$t] ÒÑÉ¾³ı¾É°æ±¾Ä¿Â¼: $($o.Name)"
+            Write-Host "[$t] å·²åˆ é™¤æ—§ç‰ˆæœ¬ç›®å½•: $($o.Name)"
         } catch {
-            # IDE ÕıÔÚÔËĞĞÊ±¸ö±ğÎÄ¼ş¿ÉÄÜ±»Õ¼ÓÃ£»É¾³ıÊ§°ÜÔòÃ÷È·ÌáÊ¾£¬±ÜÃâË«Ä¿Â¼Í¬°æ±¾³åÍ»
-            Write-Host "[$t] ¾¯¸æ: ¾ÉÄ¿Â¼ $($o.Name) É¾³ıÊ§°Ü£¨¿ÉÄÜ±»ÔËĞĞÖĞµÄ IDE Õ¼ÓÃ£©£¬Çë¹Ø±Õ IDE ºóÖØÅÜ±¾½Å±¾" -ForegroundColor Yellow
+            # IDE æ­£åœ¨è¿è¡Œæ—¶ä¸ªåˆ«æ–‡ä»¶å¯èƒ½è¢«å ç”¨ï¼›åˆ é™¤å¤±è´¥åˆ™æ˜ç¡®æç¤ºï¼Œé¿å…åŒç›®å½•åŒç‰ˆæœ¬å†²çª
+            Write-Host "[$t] è­¦å‘Š: æ—§ç›®å½• $($o.Name) åˆ é™¤å¤±è´¥ï¼ˆå¯èƒ½è¢«è¿è¡Œä¸­çš„ IDE å ç”¨ï¼‰ï¼Œè¯·å…³é—­ IDE åé‡è·‘æœ¬è„šæœ¬" -ForegroundColor Yellow
         }
     }
 
-    # ¿½±´ĞÂ°æ±¾
+    # æ‹·è´æ–°ç‰ˆæœ¬
     $dest = Join-Path $base "$extId-$ver"
     foreach ($f in $filesToCopy) {
         if (-not (Test-Path $f.Src)) { continue }
@@ -70,6 +81,6 @@ foreach ($t in $Targets) {
         New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
         Copy-Item $f.Src $dstDir -Force
     }
-    Write-Host "[$t] ÒÑ²¿Êğ v$ver -> $dest" -ForegroundColor Green
-    Write-Host "[$t] Èç¸Ã IDE µ±Ç°ÕıÔÚÔËĞĞ£¬ÇëÖØÔØ´°¿Ú£¨Reload Window£©ºóÉúĞ§" -ForegroundColor Cyan
+    Write-Host "[$t] å·²éƒ¨ç½² v$ver -> $dest" -ForegroundColor Green
+    Write-Host "[$t] å¦‚è¯¥ IDE å½“å‰æ­£åœ¨è¿è¡Œï¼Œè¯·é‡è½½çª—å£ï¼ˆReload Windowï¼‰åç”Ÿæ•ˆ" -ForegroundColor Cyan
 }
